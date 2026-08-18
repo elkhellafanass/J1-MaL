@@ -475,7 +475,232 @@ def phase12_encoding(df, precision_before, recall_before):
     }])
     print("ligne inventee -> prediction:", pipe.predict(sample)[0], "proba canular:", round(pipe.predict_proba(sample)[0][1], 4))
 
-    return precision_after, recall_after, accuracy_after
+    return precision_after, recall_after, accuracy_after, df, pipe, train_df, test_df, CAT2, NUM2
+
+
+# ---------------------------------------------------------------------------
+# phase 13 : la facture du Bureau
+# ---------------------------------------------------------------------------
+
+COST_FN = 30  # canular laisse passer
+COST_FP = 2   # relevé honnête marque canular
+
+def phase13_cost(pipe, test_df, CAT2, NUM2):
+    print("\n--- phase 13 ---")
+    proba = pipe.predict_proba(test_df[CAT2 + NUM2])[:, 1]
+    y = test_df["is_hoax"].values
+
+    seuils = np.arange(0.01, 1.0, 0.01)
+    couts = []
+    for seuil in seuils:
+        pred = (proba >= seuil).astype(int)
+        fn = ((y == 1) & (pred == 0)).sum()
+        fp = ((y == 0) & (pred == 1)).sum()
+        couts.append(fn * COST_FN + fp * COST_FP)
+    couts = np.array(couts)
+    best_i = couts.argmin()
+    best_seuil, best_cost = seuils[best_i], couts[best_i]
+
+    print("facture par tranche de seuil:")
+    for s, c in zip(seuils[::10], couts[::10]):
+        print("  ", round(s, 2), int(c))
+
+    pred05 = (proba >= 0.5).astype(int)
+    cost05 = (((y == 1) & (pred05 == 0)).sum() * COST_FN
+              + ((y == 0) & (pred05 == 1)).sum() * COST_FP)
+
+    print("seuil retenu:", round(best_seuil, 2))
+    print("facture a 0.5:", cost05)
+    print("facture au seuil retenu:", int(best_cost))
+    print("ecart:", cost05 - int(best_cost))
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(7, 4))
+        ax.plot(seuils, couts)
+        ax.axvline(best_seuil, color="green", linestyle="--", label=f"seuil retenu ({best_seuil:.2f})")
+        ax.axvline(0.5, color="red", linestyle="--", label="seuil par defaut (0.5)")
+        ax.set_xlabel("seuil")
+        ax.set_ylabel("facture (credits)")
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig("facture_par_seuil.png", dpi=110)
+        plt.close(fig)
+        print("graphique sauvegarde: facture_par_seuil.png")
+    except ImportError:
+        pass
+
+    return best_seuil, proba, y
+
+
+# ---------------------------------------------------------------------------
+# phase 14 : une promesse a 80%
+# ---------------------------------------------------------------------------
+
+def phase14_calibration(pipe, train_df, test_df, CAT2, NUM2, proba, y):
+    print("\n--- phase 14 ---")
+    bins = np.arange(0, 1.01, 0.1)
+    cat = pd.cut(proba, bins, include_lowest=True)
+    tab = pd.DataFrame({"proba": proba, "y": y, "bin": cat})
+    g = tab.groupby("bin", observed=True).agg(n=("y", "size"), annonce=("proba", "mean"), reel=("y", "mean"))
+    print(g)
+    # le systeme annonce systematiquement plus haut que ce qui se produit
+    # vraiment -> trop confiant, dans chaque tranche
+
+    from sklearn.calibration import CalibratedClassifierCV
+    cal = CalibratedClassifierCV(make_pipeline_v2(CAT2, NUM2), method="sigmoid", cv=5)
+    cal.fit(train_df[CAT2 + NUM2], train_df["is_hoax"])
+    proba_cal = cal.predict_proba(test_df[CAT2 + NUM2])[:, 1]
+
+    tab2 = pd.DataFrame({"proba": proba_cal, "y": y})
+    tab2["bin"] = pd.qcut(tab2["proba"], 8, duplicates="drop")
+    g2 = tab2.groupby("bin", observed=True).agg(n=("y", "size"), annonce=("proba", "mean"), reel=("y", "mean"))
+    print(g2)
+
+    return cal
+
+
+# ---------------------------------------------------------------------------
+# phase 15 : deux analystes, deux chiffres
+# ---------------------------------------------------------------------------
+
+def phase15_intervalle(df, CAT2, NUM2, n_splits=20):
+    print("\n--- phase 15 ---")
+    X = df[CAT2 + NUM2]
+    y = df["is_hoax"]
+    groups = df["event_id"]
+
+    recalls = []
+    for seed in range(n_splits):
+        gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed)
+        train_idx, test_idx = next(gss.split(X, y, groups))
+        pipe = make_pipeline_v2(CAT2, NUM2)
+        pipe.fit(X.iloc[train_idx], y.iloc[train_idx])
+        pred = pipe.predict(X.iloc[test_idx])
+        recalls.append(recall_score(y.iloc[test_idx], pred, zero_division=0))
+
+    print("decoupes utilisees:", n_splits)
+    print("rappel min/moyen/max:", round(min(recalls) * 100, 1), round(np.mean(recalls) * 100, 1), round(max(recalls) * 100, 1))
+    return recalls
+
+
+# ---------------------------------------------------------------------------
+# phase 16 : trois dossiers sur le bureau
+# ---------------------------------------------------------------------------
+
+def phase16_explications(pipe, test_df, CAT2, NUM2, proba, y, seuil):
+    print("\n--- phase 16 ---")
+    X_test = test_df[CAT2 + NUM2]
+    pred = (proba >= seuil).astype(int)
+
+    idx_confident = int(np.argsort(-proba)[0])
+    above = np.where(proba >= seuil)[0]
+    idx_borderline = int(above[np.argsort(proba[above])[0]])
+    missed = np.where((y == 1) & (pred == 0))[0]
+    idx_missed = int(missed[np.argsort(-proba[missed])[0]])
+
+    pre = pipe.named_steps["pre"]
+    clf = pipe.named_steps["clf"]
+    feat_names = pre.get_feature_names_out()
+    coefs = clf.coef_[0]
+    Xt = pre.transform(X_test)
+    if hasattr(Xt, "toarray"):
+        Xt = Xt.toarray()
+
+    dossiers = {"confiant": idx_confident, "limite": idx_borderline, "rate": idx_missed}
+    for label, idx in dossiers.items():
+        row = test_df.iloc[idx]
+        print(label, "proba=", round(float(proba[idx]), 4), "y=", int(y[idx]),
+              row[["datetime", "city", "state", "shape_clean"]].to_dict())
+        contrib = coefs * Xt[idx]
+        top = np.argsort(-np.abs(contrib))[:5]
+        for j in top:
+            print("   ", feat_names[j], round(float(contrib[j]), 3))
+
+    from sklearn.metrics import average_precision_score
+    baseline_ap = average_precision_score(y, proba)
+    drops = []
+    for c in CAT2 + NUM2:
+        Xs = X_test.copy()
+        Xs[c] = Xs[c].sample(frac=1, random_state=0).values
+        p = pipe.predict_proba(Xs)[:, 1]
+        drops.append((c, baseline_ap - average_precision_score(y, p)))
+    drops.sort(key=lambda t: -t[1])
+    print("classement des colonnes (baisse de l'AP quand on la melange):")
+    for c, d in drops:
+        print("  ", c, round(d, 5))
+
+    return dossiers
+
+
+# ---------------------------------------------------------------------------
+# phase 17 : l'angle mort du Bureau
+# ---------------------------------------------------------------------------
+
+def zone_of(country):
+    if country == "us":
+        return "US"
+    if country == "ca":
+        return "Canada"
+    if country == "gb":
+        return "UK"
+    return "Autres"
+
+
+def phase17_zones(test_df, proba, y, seuil):
+    print("\n--- phase 17 ---")
+    pred = (proba >= seuil).astype(int)
+    zones = test_df["country"].apply(zone_of).values
+
+    print("GLOBAL", "n=", len(y), "canular%=", round(y.mean() * 100, 2),
+          "rappel=", round(recall_score(y, pred, zero_division=0) * 100, 1),
+          "precision=", round(precision_score(y, pred, zero_division=0) * 100, 2))
+    for z in ["US", "Canada", "UK", "Autres"]:
+        m = zones == z
+        yt, pr = y[m], pred[m]
+        print(z, "n=", int(m.sum()), "n_canular=", int(yt.sum()), "canular%=", round(yt.mean() * 100, 2),
+              "rappel=", round(recall_score(yt, pr, zero_division=0) * 100, 1),
+              "precision=", round(precision_score(yt, pr, zero_division=0) * 100, 2))
+
+
+# ---------------------------------------------------------------------------
+# phase 18 : la transmission d'archive
+# ---------------------------------------------------------------------------
+
+def phase18_derive(df, CAT2, NUM2, recall8, precision8):
+    print("\n--- phase 18 ---")
+    year = df["date_posted_dt"].dt.year
+    g = df.groupby(year)["is_hoax"].agg(n="size", taux="mean")
+    print(g)
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.plot(g.index, g["taux"] * 100, marker="o")
+        ax.set_xlabel("annee de reception (date_posted)")
+        ax.set_ylabel("% de canulars")
+        ax.set_title("proportion de canulars par annee")
+        fig.tight_layout()
+        fig.savefig("canulars_par_annee.png", dpi=110)
+        plt.close(fig)
+        print("graphique sauvegarde: canulars_par_annee.png")
+    except ImportError:
+        print("matplotlib absent, graphique non genere")
+
+    train_df2, test_df2, cutoff2 = temporal_split(df, frac=0.5)
+    print("coupure 50/50:", cutoff2.date())
+    print("canular train/test (50/50):", round(train_df2["is_hoax"].mean() * 100, 2), round(test_df2["is_hoax"].mean() * 100, 2))
+    pipe2 = make_pipeline_v2(CAT2, NUM2)
+    pipe2.fit(train_df2[CAT2 + NUM2], train_df2["is_hoax"])
+    pred2 = pipe2.predict(test_df2[CAT2 + NUM2])
+    recall2 = recall_score(test_df2["is_hoax"], pred2, zero_division=0)
+    precision2 = precision_score(test_df2["is_hoax"], pred2, zero_division=0)
+    print("rappel phase8 vs 50/50:", round(recall8 * 100, 1), round(recall2 * 100, 1))
+    print("precision phase8 vs 50/50:", round(precision8 * 100, 1), round(precision2 * 100, 2))
 
 
 def main():
@@ -492,7 +717,19 @@ def main():
     phase9_missingness(df)
     precision10, recall10 = phase10_pipeline(df, precision8, recall8)
     df = phase11_duration(df)
-    phase12_encoding(df, precision10, recall10)
+    precision12, recall12, _, df, pipe, train_df, test_df, CAT2, NUM2 = phase12_encoding(df, precision10, recall10)
+
+    seuil, proba, y = phase13_cost(pipe, test_df, CAT2, NUM2)
+    phase14_calibration(pipe, train_df, test_df, CAT2, NUM2, proba, y)
+
+    df["obs_date"] = df["datetime_dt"].dt.date
+    df["event_id"] = (df["city"].astype(str) + "|" + df["state"].astype(str) + "|"
+                       + df["country"].astype(str) + "|" + df["obs_date"].astype(str))
+    phase15_intervalle(df, CAT2, NUM2)
+
+    phase16_explications(pipe, test_df, CAT2, NUM2, proba, y, seuil)
+    phase17_zones(test_df, proba, y, seuil)
+    phase18_derive(df, CAT2, NUM2, recall8, precision8)
 
 
 if __name__ == "__main__":
