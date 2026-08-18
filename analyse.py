@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import sys
 import urllib.request
 
@@ -7,9 +8,10 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, precision_score, recall_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -193,14 +195,304 @@ def phase6_baseline(df, accuracy_real, recall_real):
     print("mon modele exactitude/rappel:", round(accuracy_real * 100, 2), round(recall_real * 100, 1))
 
 
+# ---------------------------------------------------------------------------
+# phase 7 : plusieurs temoins, un seul evenement
+# ---------------------------------------------------------------------------
+
+def phase7_events(df, precision_before, recall_before):
+    print("\n--- phase 7 ---")
+    df = df.copy()
+    df["obs_date"] = df["datetime_dt"].dt.date
+    df["event_id"] = (df["city"].astype(str) + "|" + df["state"].astype(str) + "|"
+                       + df["country"].astype(str) + "|" + df["obs_date"].astype(str))
+
+    sizes = df.groupby("event_id").size()
+    print("evenements avec plus d'un temoin:", (sizes > 1).sum())
+    print("temoins du plus gros evenement:", sizes.max())
+
+    c = df["comments"].fillna("")
+    dup_mask = c.duplicated(keep=False) & (c.str.strip() != "")
+    print("relevés dont le temoignage est recopie mot pour mot ailleurs:", dup_mask.sum())
+    # ce sont surtout de courtes phrases generiques ("Fireball", "UFO") reutilisees
+    # sur des evenements sans rapport entre eux, pas des lignes dupliquees par erreur
+    # (aucune ligne n'est identique sur les 11 colonnes) -> on les garde toutes.
+
+    df = prepare_features(df)
+    X = df[CAT_COLS + NUM_COLS]
+    y = df["is_hoax"]
+
+    # la decoupe d'hier (aleatoire, sans notion d'evenement)
+    X_train, X_test = train_test_split(X, test_size=0.2, random_state=RANDOM_STATE, stratify=y)[:2]
+    train_events = set(df.loc[X_train.index, "event_id"])
+    test_events = set(df.loc[X_test.index, "event_id"])
+    straddling = train_events & test_events
+    print("relevés a cheval sur les deux cotes hier:", df["event_id"].isin(straddling).sum())
+
+    # nouvelle decoupe : un evenement entier d'un seul cote
+    gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=RANDOM_STATE)
+    train_idx, test_idx = next(gss.split(X, y, groups=df["event_id"]))
+    pipe = make_pipeline(use_comments=False)
+    pipe.fit(X.iloc[train_idx], y.iloc[train_idx])
+    pred = pipe.predict(X.iloc[test_idx])
+    recall_after = recall_score(y.iloc[test_idx], pred, zero_division=0)
+    precision_after = precision_score(y.iloc[test_idx], pred, zero_division=0)
+    print("rappel avant/apres:", round(recall_before * 100, 1), round(recall_after * 100, 1))
+    print("precision avant/apres:", round(precision_before * 100, 1), round(precision_after * 100, 1))
+
+    biggest = sizes.idxmax()
+    print("exemple d'evenement entier (tous les temoins, meme cote garanti):")
+    print(df.loc[df["event_id"] == biggest, ["datetime", "city", "state", "shape"]].to_string())
+
+    return precision_after, recall_after
+
+
+# ---------------------------------------------------------------------------
+# phase 8 : l'ordre des choses
+# ---------------------------------------------------------------------------
+
+def temporal_split(df, frac=0.8):
+    df_sorted = df.sort_values("date_posted_dt").reset_index(drop=True)
+    cut = int(len(df_sorted) * frac)
+    return df_sorted.iloc[:cut].copy(), df_sorted.iloc[cut:].copy(), df_sorted.loc[cut, "date_posted_dt"]
+
+
+def phase8_temporal_split(df, precision_before, recall_before):
+    print("\n--- phase 8 ---")
+    # on coupe sur date_posted (date de reception au Bureau), pas sur la date
+    # d'observation : le systeme en production ne connait que ce qui a deja
+    # ete recu, jamais l'observation elle-meme avant qu'elle n'arrive
+    train_df, test_df, cutoff = temporal_split(df)
+    print("date de coupure:", cutoff.date())
+    print("relevés de chaque cote:", len(train_df), len(test_df))
+    print("proportion de canulars de chaque cote:", round(train_df["is_hoax"].mean() * 100, 2), round(test_df["is_hoax"].mean() * 100, 2))
+
+    pipe = make_pipeline(use_comments=False)
+    pipe.fit(train_df[CAT_COLS + NUM_COLS], train_df["is_hoax"])
+    pred = pipe.predict(test_df[CAT_COLS + NUM_COLS])
+    recall_after = recall_score(test_df["is_hoax"], pred, zero_division=0)
+    precision_after = precision_score(test_df["is_hoax"], pred, zero_division=0)
+    print("rappel avant/apres:", round(recall_before * 100, 1), round(recall_after * 100, 1))
+    print("precision avant/apres:", round(precision_before * 100, 1), round(precision_after * 100, 1))
+
+    return precision_after, recall_after
+
+
+# ---------------------------------------------------------------------------
+# phase 9 : les cases vides
+# ---------------------------------------------------------------------------
+
+def phase9_missingness(df):
+    print("\n--- phase 9 ---")
+    empty_counts = {c: (df[c].fillna("").str.strip() == "").sum()
+                     for c in ["city", "state", "country", "shape", "duration_hours_min"]}
+    top3 = sorted(empty_counts.items(), key=lambda kv: -kv[1])[:3]
+    print("colonnes les plus trouees:", top3)
+
+    for col, _ in top3:
+        empty = df[col].fillna("").str.strip() == ""
+        print(col, "canular avec trou:", round(df.loc[empty, "is_hoax"].mean() * 100, 2),
+              "canular sans trou:", round(df.loc[~empty, "is_hoax"].mean() * 100, 2))
+    # le trou est plus souvent associe a un canular que la moyenne -> on ne le
+    # bouche pas silencieusement. les colonnes categorielles gardent la chaine
+    # vide comme categorie a part (deja le cas avec le one-hot encoder), et un
+    # indicateur duration_missing est ajoute en phase 11 pour la duree.
+
+
+# ---------------------------------------------------------------------------
+# phase 10 : la chaine de traitement du Bureau
+# ---------------------------------------------------------------------------
+
+def make_pipeline_v2(cat_cols, num_cols):
+    pre = ColumnTransformer([
+        ("cat", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=20), cat_cols),
+        ("num", Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler())]), num_cols),
+    ])
+    clf = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=RANDOM_STATE)
+    return Pipeline([("pre", pre), ("clf", clf)])
+
+
+def phase10_pipeline(df, precision_before, recall_before):
+    print("\n--- phase 10 ---")
+    train_df, test_df, _ = temporal_split(df)
+    print("proportion de canulars train/test:", round(train_df["is_hoax"].mean() * 100, 2), round(test_df["is_hoax"].mean() * 100, 2))
+
+    # SimpleImputer est mis DANS le pipeline : sa mediane est apprise avec
+    # pipe.fit(train), jamais sur le fichier entier
+    pipe = make_pipeline_v2(CAT_COLS, NUM_COLS)
+    pipe.fit(train_df[CAT_COLS + NUM_COLS], train_df["is_hoax"])
+    pred = pipe.predict(test_df[CAT_COLS + NUM_COLS])
+    recall_after = recall_score(test_df["is_hoax"], pred, zero_division=0)
+    precision_after = precision_score(test_df["is_hoax"], pred, zero_division=0)
+    print("rappel avant/apres:", round(recall_before * 100, 1), round(recall_after * 100, 1))
+    print("precision avant/apres:", round(precision_before * 100, 1), round(precision_after * 100, 1))
+
+    sample = pd.DataFrame([{
+        "state": "ca", "country": "us", "shape": "light",
+        "duration_seconds_num": 120, "latitude_num": 34.0, "longitude_num": -118.0,
+        "month": 7, "hour": 22, "weekday": 5,
+    }])
+    print("ligne inventee -> prediction:", pipe.predict(sample)[0], "proba canular:", round(pipe.predict_proba(sample)[0][1], 4))
+
+    return precision_after, recall_after
+
+
+# ---------------------------------------------------------------------------
+# phase 11 : combien de temps ca a dure
+# ---------------------------------------------------------------------------
+
+WORD_NUM = {"a": "1", "an": "1", "one": "1", "two": "2", "three": "3", "four": "4",
+            "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+            "half": "1/2"}
+UNIT_SECONDS = {"sec": 1, "secs": 1, "second": 1, "seconds": 1, "s": 1,
+                "min": 60, "mins": 60, "minute": 60, "minutes": 60, "m": 60,
+                "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600, "h": 3600,
+                "day": 86400, "days": 86400}
+_NUM_RE = r"\d+(?:\.\d+)?(?:\s+\d+/\d+)?|\d+/\d+"
+_DURATION_PATTERN = re.compile(
+    rf"({_NUM_RE})\s*(?:-\s*({_NUM_RE}))?\s*"
+    r"(sec(?:ond)?s?|s\b|min(?:ute)?s?|m\b|h(?:ou)?rs?|hrs?|h\b|days?)",
+    re.IGNORECASE
+)
+
+
+def _to_float(tok):
+    tok = tok.strip()
+    if " " in tok:
+        whole, frac = tok.split(" ", 1)
+        n, d = frac.split("/")
+        return float(whole) + float(n) / float(d)
+    if "/" in tok:
+        n, d = tok.split("/")
+        return float(n) / float(d)
+    return float(tok)
+
+
+def parse_duration_text(s):
+    if not isinstance(s, str) or not s.strip():
+        return None
+    s = " ".join(WORD_NUM.get(t, t) for t in s.strip().lower().split())
+    m = _DURATION_PATTERN.search(s)
+    if not m:
+        return None
+    lo = _to_float(m.group(1))
+    hi = _to_float(m.group(2)) if m.group(2) else lo
+    unit = m.group(3).rstrip(".")
+    mult = UNIT_SECONDS.get(unit)
+    if mult is None:
+        for key in UNIT_SECONDS:
+            if unit.startswith(key):
+                mult = UNIT_SECONDS[key]
+                break
+    if mult is None:
+        return None
+    return (lo + hi) / 2 * mult
+
+
+def phase11_duration(df):
+    print("\n--- phase 11 ---")
+    df = df.copy()
+    df["dur_text_sec"] = df["duration_hours_min"].apply(parse_duration_text)
+
+    sec = df["duration_seconds_num"]
+    txt = df["dur_text_sec"]
+    # la colonne "propre" annonce parfois 0 alors que le texte du temoin est
+    # lisible -> on recupere la duree depuis le texte dans ce cas precis
+    use_text = (sec.isna() | (sec == 0)) & txt.notna()
+    duration_clean = sec.where(~use_text, txt)
+    duration_clean = duration_clean.where(duration_clean.notna() & (duration_clean > 0))
+
+    both_valid = sec.notna() & (sec > 0) & txt.notna()
+    contradiction = both_valid & (abs(sec - txt) > sec.clip(lower=1) * 0.5) & (abs(sec - txt) > 5)
+    print("les deux colonnes se contredisent:", contradiction.sum())
+    ex_idx = contradiction[contradiction].index[0]
+    print("exemple:", df.loc[ex_idx, ["duration_seconds", "duration_hours_min"]].to_dict(), "-> texte =", round(txt.loc[ex_idx]), "s")
+
+    more_than_day = duration_clean > 86400
+    print("plus d'une journee annoncee:", more_than_day.sum())
+    top3 = duration_clean.sort_values(ascending=False).head(3)
+    print(df.loc[top3.index, ["city", "duration_seconds", "duration_hours_min"]].to_string())
+    # une duree de plusieurs annees ne decrit pas une observation, mais une
+    # habitude ou un phenomene recurrent -> on l'ecarte plutot que la garder
+    duration_final = duration_clean.where(duration_clean <= 86400)
+
+    print("duree mediane:", duration_final.median(), "secondes")
+    print("inutilisable apres traitement:", duration_final.isna().sum())
+
+    df["duration_final"] = duration_final
+    df["duration_missing"] = duration_final.isna().astype(int)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# phase 12 : la ville et l'heure
+# ---------------------------------------------------------------------------
+
+def phase12_encoding(df, precision_before, recall_before):
+    print("\n--- phase 12 ---")
+    df = df.copy()
+    df["month"] = df["datetime_dt"].dt.month
+    df["weekday"] = df["datetime_dt"].dt.dayofweek
+    hour = df["datetime_dt"].dt.hour
+    df["hour_sin"] = np.sin(2 * np.pi * hour / 24)
+    df["hour_cos"] = np.cos(2 * np.pi * hour / 24)
+
+    def hour_dist(h1, h2):
+        p1 = (np.sin(2 * np.pi * h1 / 24), np.cos(2 * np.pi * h1 / 24))
+        p2 = (np.sin(2 * np.pi * h2 / 24), np.cos(2 * np.pi * h2 / 24))
+        return round(float(np.hypot(p1[0] - p2[0], p1[1] - p2[1])), 3)
+
+    print("distance 23h-0h:", hour_dist(23, 0), " distance 23h-20h:", hour_dist(23, 20))
+
+    df["shape_clean"] = df["shape"].replace({"changed": "changing", "round": "circle"})
+    print("formes distinctes apres fusion:", df.loc[df["shape_clean"] != "", "shape_clean"].nunique())
+
+    n_villes = df["city"].nunique()
+    n_villes_uniques = (df["city"].value_counts() == 1).sum()
+    print("villes distinctes:", n_villes, " dont vues une seule fois:", n_villes_uniques)
+
+    CAT2 = ["state", "country", "shape_clean", "city"]
+    NUM2 = ["duration_final", "duration_missing", "latitude_num", "longitude_num", "month", "weekday", "hour_sin", "hour_cos"]
+
+    print("largeur si la ville est encodee sans regroupement:", n_villes)
+
+    train_df, test_df, _ = temporal_split(df)
+    pipe = make_pipeline_v2(CAT2, NUM2)
+    pipe.fit(train_df[CAT2 + NUM2], train_df["is_hoax"])
+    width = pipe.named_steps["pre"].transform(train_df[CAT2 + NUM2]).shape[1]
+    print("largeur reelle du tableau final:", width)
+
+    pred = pipe.predict(test_df[CAT2 + NUM2])
+    recall_after = recall_score(test_df["is_hoax"], pred, zero_division=0)
+    precision_after = precision_score(test_df["is_hoax"], pred, zero_division=0)
+    accuracy_after = accuracy_score(test_df["is_hoax"], pred)
+    print("rappel avant/apres:", round(recall_before * 100, 1), round(recall_after * 100, 1))
+    print("precision avant/apres:", round(precision_before * 100, 1), round(precision_after * 100, 1))
+
+    sample = pd.DataFrame([{
+        "state": "ca", "country": "us", "shape_clean": "light", "city": "inventville",
+        "duration_final": 120, "duration_missing": 0, "latitude_num": 34.0, "longitude_num": -118.0,
+        "month": 7, "weekday": 5, "hour_sin": np.sin(2 * np.pi * 22 / 24), "hour_cos": np.cos(2 * np.pi * 22 / 24),
+    }])
+    print("ligne inventee -> prediction:", pipe.predict(sample)[0], "proba canular:", round(pipe.predict_proba(sample)[0][1], 4))
+
+    return precision_after, recall_after, accuracy_after
+
+
 def main():
     download_data()
     clean_rows, misaligned_rows = phase1_load()
     df = phase2_types(clean_rows)
     df = phase3_hoax_rule(df)
-    df, precision_before, recall_before, _ = phase4_first_model(df)
-    precision_after, recall_after, accuracy_after = phase5_leakage(df, precision_before, recall_before)
-    phase6_baseline(df, accuracy_after, recall_after)
+    df, precision4, recall4, _ = phase4_first_model(df)
+    precision5, recall5, accuracy5 = phase5_leakage(df, precision4, recall4)
+    phase6_baseline(df, accuracy5, recall5)
+
+    precision7, recall7 = phase7_events(df, precision5, recall5)
+    precision8, recall8 = phase8_temporal_split(df, precision7, recall7)
+    phase9_missingness(df)
+    precision10, recall10 = phase10_pipeline(df, precision8, recall8)
+    df = phase11_duration(df)
+    phase12_encoding(df, precision10, recall10)
 
 
 if __name__ == "__main__":
